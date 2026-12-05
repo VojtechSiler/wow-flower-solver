@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect Solver</title>
+<style>
+  :root { --bg:#14161c; --panel:#1e2129; --line:#3a3f4b; --text:#e8e9ec; --muted:#9aa0ab; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, Segoe UI, sans-serif;
+         display:flex; justify-content:center; padding:24px 16px; }
+  .app { display:flex; gap:24px; flex-wrap:wrap; justify-content:center; align-items:flex-start; }
+  canvas { background:#0b0c10; border-radius:10px; cursor:pointer; max-width:100%; touch-action:none; }
+  .side { background:var(--panel); border-radius:10px; padding:18px; width:280px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .hint { color:var(--muted); font-size:13px; margin:0 0 14px; }
+  .colors { display:flex; flex-direction:column; gap:6px; margin-bottom:14px; }
+  .color { display:flex; align-items:center; gap:10px; padding:6px 8px; border-radius:8px; border:2px solid transparent;
+           background:#262a33; cursor:pointer; color:var(--text); font:inherit; text-align:left; }
+  .color.active { border-color:#fff; }
+  .dot { width:20px; height:20px; border-radius:50%; flex:none; border:1px solid #0006; }
+  .count { margin-left:auto; color:var(--muted); font-size:13px; }
+  .count.full { color:#7ee787; }
+  .row { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  button.act { flex:1; padding:9px 10px; border-radius:8px; border:0; font:inherit; cursor:pointer; background:#353a46; color:var(--text); }
+  button.act.primary { background:#2f6feb; color:#fff; font-weight:600; }
+  button.act:disabled { opacity:.5; cursor:default; }
+  label.opt { display:flex; gap:8px; align-items:center; margin-top:10px; font-size:14px; }
+  .status { margin-top:14px; min-height:40px; font-size:14px; }
+  .status.err { color:#ff7b72; } .status.ok { color:#7ee787; }
+  input[type=number] { width:52px; }
+  input[type=number], select { background:#262a33; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <canvas id="board"></canvas>
+  <div class="side">
+    <h1>Connect Solver</h1>
+    <p class="hint">Pick a colour, then click its two dots on the grid. Click a dot again (or right-click) to remove it. Then press <b>Solve</b>.</p>
+    <div class="colors" id="colors"></div>
+    <label class="opt">Grid
+      <input type="number" id="gw" min="2" max="25" value="11"> wide ×
+      <input type="number" id="gh" min="2" max="25" value="11"> tall
+    </label>
+    <label class="opt"><input type="checkbox" id="fill" checked> Paths must fill every cell</label>
+    <div class="row">
+      <button class="act primary" id="solve">Solve</button>
+    </div>
+    <div class="row">
+      <button class="act" id="clearPaths">Clear paths</button>
+      <button class="act" id="reset">Reset all</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+</div>
+
+<script src="solver.js"></script>
+<script>
+const COLORS = [
+  { name: 'Pink',        hex: '#ff6ec7' },
+  { name: 'Red',         hex: '#e5262d' },
+  { name: 'Yellow',      hex: '#ffe31a' },
+  { name: 'Purple',      hex: '#a020f0' },
+  { name: 'White',       hex: '#f4f4f4' },
+  { name: 'Blue',        hex: '#1e78ff' },
+  { name: 'Blue-purple', hex: '#6a5cff' },
+];
+
+let W = 11, H = 11;
+let endpoints = COLORS.map(() => []);   // per colour: list of cell indices (max 2)
+let solution = null;                    // per colour: ordered list of cells
+let active = 0;
+let worker = null;
+
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const solveBtn = document.getElementById('solve');
+
+// ---------- UI ----------
+const gwIn = document.getElementById('gw'), ghIn = document.getElementById('gh');
+function resize() {
+  const clamp = v => Math.max(2, Math.min(25, Math.round(+v) || 2));
+  const w = clamp(gwIn.value), h = clamp(ghIn.value);
+  gwIn.value = w; ghIn.value = h;
+  if (w === W && h === H) return;
+  stopWorker();
+  // keep dots that still fit on the new grid
+  endpoints = endpoints.map(list => list
+    .map(i => [Math.floor(i / W), i % W])
+    .filter(([r, c]) => r < h && c < w)
+    .map(([r, c]) => r * w + c));
+  W = w; H = h;
+  solution = null; setStatus(''); renderColors(); layout();
+}
+gwIn.onchange = resize; ghIn.onchange = resize;
+
+function renderColors() {
+  const box = document.getElementById('colors');
+  box.innerHTML = '';
+  COLORS.forEach((c, k) => {
+    const b = document.createElement('button');
+    b.className = 'color' + (k === active ? ' active' : '');
+    const n = endpoints[k].length;
+    b.innerHTML = `<span class="dot" style="background:${c.hex}"></span>${c.name}<span class="count ${n === 2 ? 'full' : ''}">${n}/2</span>`;
+    b.onclick = () => { active = k; renderColors(); };
+    box.appendChild(b);
+  });
+}
+
+function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = 'status ' + (cls || ''); }
+
+// ---------- drawing ----------
+let cell = 48, pad = 6;
+function layout() {
+  const maxPx = Math.min(600, window.innerWidth - 32);
+  cell = Math.min(64, Math.floor((maxPx - pad * 2) / Math.max(W, H)));
+  const pw = cell * W + pad * 2, ph = cell * H + pad * 2;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = pw + 'px'; canvas.style.height = ph + 'px';
+  canvas.width = pw * dpr; canvas.height = ph * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+
+function center(i) { return [pad + (i % W) * cell + cell / 2, pad + Math.floor(i / W) * cell + cell / 2]; }
+
+function draw() {
+  ctx.clearRect(0, 0, cell * W + pad * 2, cell * H + pad * 2);
+  // path cell tint
+  if (solution) solution.forEach((p, k) => {
+    if (!p) return;
+    ctx.fillStyle = COLORS[k].hex + '33';
+    p.forEach(i => ctx.fillRect(pad + (i % W) * cell, pad + Math.floor(i / W) * cell, cell, cell));
+  });
+  // grid lines
+  ctx.strokeStyle = '#3a3f4b'; ctx.lineWidth = 1;
+  for (let i = 0; i <= W; i++) {
+    ctx.beginPath(); ctx.moveTo(pad + i * cell + .5, pad); ctx.lineTo(pad + i * cell + .5, pad + H * cell); ctx.stroke();
+  }
+  for (let i = 0; i <= H; i++) {
+    ctx.beginPath(); ctx.moveTo(pad, pad + i * cell + .5); ctx.lineTo(pad + W * cell, pad + i * cell + .5); ctx.stroke();
+  }
+  // paths
+  if (solution) solution.forEach((p, k) => {
+    if (!p || p.length < 2) return;
+    ctx.strokeStyle = COLORS[k].hex; ctx.lineWidth = cell * 0.32; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    p.forEach((i, j) => { const [x, y] = center(i); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke();
+  });
+  // endpoints
+  endpoints.forEach((list, k) => list.forEach(i => {
+    const [x, y] = center(i);
+    ctx.beginPath(); ctx.arc(x, y, cell * 0.36, 0, Math.PI * 2);
+    ctx.fillStyle = COLORS[k].hex; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#000a'; ctx.stroke();
+  }));
+}
+
+// ---------- input ----------
+function cellAt(ev) {
+  const r = canvas.getBoundingClientRect();
+  const x = ev.clientX - r.left - pad, y = ev.clientY - r.top - pad;
+  const c = Math.floor(x / cell), row = Math.floor(y / cell);
+  if (c < 0 || row < 0 || c >= W || row >= H) return -1;
+  return row * W + c;
+}
+function ownerOf(i) { for (let k = 0; k < endpoints.length; k++) if (endpoints[k].includes(i)) return k; return -1; }
+
+canvas.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const i = cellAt(e); if (i < 0) return;
+  const k = ownerOf(i);
+  if (k >= 0) { endpoints[k] = endpoints[k].filter(x => x !== i); changed(); }
+});
+canvas.addEventListener('click', e => {
+  const i = cellAt(e); if (i < 0) return;
+  const k = ownerOf(i);
+  if (k >= 0) {                          // clicking a dot removes it
+    endpoints[k] = endpoints[k].filter(x => x !== i);
+    active = k;
+  } else {
+    if (endpoints[active].length >= 2) endpoints[active].shift();
+    endpoints[active].push(i);
+    if (endpoints[active].length === 2) {   // jump to next colour that still needs dots
+      for (let s = 1; s <= COLORS.length; s++) {
+        const n = (active + s) % COLORS.length;
+        if (endpoints[n].length < 2) { active = n; break; }
+      }
+    }
+  }
+  changed();
+});
+function changed() { solution = null; setStatus(''); renderColors(); draw(); }
+
+document.getElementById('clearPaths').onclick = () => { solution = null; setStatus(''); draw(); };
+document.getElementById('reset').onclick = () => { stopWorker(); endpoints = COLORS.map(() => []); active = 0; changed(); };
+
+// ---------- solving ----------
+function stopWorker() {
+  if (worker) { worker.terminate(); worker = null; }
+  solveBtn.textContent = 'Solve'; solveBtn.classList.add('primary');
+}
+
+function makeWorker() {
+  const src = solvePuzzle.toString() + '\n' + solveWithFallback.toString() + `
+    onmessage = e => {
+      const { W, H, eps, fill } = e.data;
+      const r = solveWithFallback(W, H, eps, fill, (n, label) => postMessage({ progress: n, label }));
+      postMessage({ result: r });
+    };`;
+  return new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+}
+
+solveBtn.onclick = () => {
+  if (worker) { stopWorker(); setStatus('Stopped.'); return; }
+  const used = [];
+  for (let k = 0; k < COLORS.length; k++) {
+    const n = endpoints[k].length;
+    if (n === 1) { setStatus(`${COLORS[k].name} has only one dot — place its pair or remove it.`, 'err'); return; }
+    if (n === 2) used.push(k);
+  }
+  if (!used.length) { setStatus('Place at least one pair of dots first.', 'err'); return; }
+  const eps = used.map(k => endpoints[k].slice());
+  const fill = document.getElementById('fill').checked;
+  const t0 = performance.now();
+  solution = null; draw();
+  setStatus('Solving…');
+
+  const finish = r => {
+    stopWorker();
+    const secs = ((performance.now() - t0) / 1000).toFixed(2);
+    if (r.status === 'ok') {
+      solution = COLORS.map(() => null);
+      used.forEach((k, j) => solution[k] = r.paths[j]);
+      draw();
+      const note = fill && !r.fill ? ' (no full-board solution found, so some cells are left empty)' : '';
+      setStatus(`Solved in ${secs}s${note}.`, 'ok');
+    } else if (r.status === 'limit') {
+      setStatus(`Gave up after ${r.nodes.toLocaleString()} steps. Check the dots are placed correctly.`, 'err');
+    } else {
+      setStatus('No solution exists for these dots. Check that they are placed correctly.', 'err');
+    }
+  };
+
+  try {
+    worker = makeWorker();
+    solveBtn.textContent = 'Stop'; solveBtn.classList.remove('primary');
+    worker.onmessage = e => {
+      if (e.data.result) finish(e.data.result);
+      else setStatus(`Solving (${e.data.label})… ${e.data.progress.toLocaleString()} steps`);
+    };
+    worker.onerror = () => { stopWorker(); setTimeout(() => finish(solveWithFallback(W, H, eps, fill)), 20); };
+    worker.postMessage({ W, H, eps, fill });
+  } catch (err) {               // browsers that block workers on local files
+    worker = null;
+    setTimeout(() => finish(solveWithFallback(W, H, eps, fill)), 20);
+  }
+};
+
+window.addEventListener('resize', layout);
+renderColors();
+layout();
+</script>
+</body>
+</html>
